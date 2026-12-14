@@ -1,3 +1,19 @@
+# Cut a GitHub Release when a version tag is pushed.
+#
+# This is separate from the upstream BattlePlugins release path. That path
+# is the Maven and Modrinth publish steps in build.yml, and those steps
+# stay gated to BattlePlugins/BattleArena. This workflow only attaches the
+# usable plugin JAR to a GitHub Release on this repository.
+#
+# The file that used to live here was copied from another project: it
+# built shadowJar, downloaded CommandAPI, and looked for Villages-*.jar.
+# BattleArena's shippable file is the Gradle bundledJar output,
+# BattleArena-<version>.jar (see plugin/build.gradle.kts).
+#
+# Tag forms accepted: v1.2.3 or 1.2.3. The tag's version is written into
+# the existing version= line in gradle.properties so the JAR name matches
+# the tag. Other Gradle settings in that file are left in place.
+
 name: Release
 
 on:
@@ -11,72 +27,79 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    
+
     steps:
-      - name: Checkout code
+      - name: Checkout BattleArena
         uses: actions/checkout@v4
-      
-      - name: Set up JDK 21
+
+      - name: Checkout clockworx-data
+        # includeBuild("../clockworx-data") in settings.gradle.kts. The
+        # checkout action cannot write outside the workspace, so clone the
+        # sibling library directly. main is its default branch.
+        run: |
+          dest="$GITHUB_WORKSPACE/../clockworx-data"
+          rm -rf "$dest"
+          git clone --depth 1 --branch main \
+            https://github.com/radawson/clockworx-data.git \
+            "$dest"
+          test -f "$dest/settings.gradle.kts"
+
+      - name: Set up JDK 25
         uses: actions/setup-java@v4
         with:
-          java-version: '21'
+          java-version: '25'
           distribution: 'temurin'
-      
-      - name: Cache Gradle dependencies
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
-          restore-keys: |
-            ${{ runner.os }}-gradle-
-      
-      - name: Make gradlew executable
+          cache: gradle
+
+      - name: Make Gradle wrapper executable
         run: chmod +x gradlew
-      
-      - name: Download CommandAPI dependency
-        run: |
-          mkdir -p libs
-          curl -L -o libs/commandapi-bukkit-shade-11.1.0.jar \
-            "https://hangarcdn.papermc.io/plugins/Skepter/CommandAPI/versions/11.1.0/PAPER/CommandAPI-11.1.0-Paper.jar"
-          ls -la libs/
-      
+
       - name: Extract version from tag
         id: tag_version
         run: |
           TAG_NAME=${GITHUB_REF#refs/tags/}
-          # Remove 'v' prefix if present
+          # Drop a single leading "v" so v5.0.6 and 5.0.6 both become 5.0.6.
           VERSION=${TAG_NAME#v}
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "tag=$TAG_NAME" >> $GITHUB_OUTPUT
-      
-      - name: Update version in gradle.properties
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Set release version
+        # Replace only the version property. Rewriting the whole file would
+        # drop the Gradle memory and parallelism settings this build needs.
         run: |
-          echo "version=${{ steps.tag_version.outputs.version }}" > gradle.properties
-      
-      - name: Build shadow JAR
-        run: ./gradlew shadowJar
-      
-      - name: Get JAR filename
+          VERSION="${{ steps.tag_version.outputs.version }}"
+          grep -q '^version=' gradle.properties
+          sed -i "s/^version=.*/version=${VERSION}/" gradle.properties
+          grep -q "^version=${VERSION}$" gradle.properties
+
+      - name: Build bundled plugin JAR
+        run: ./gradlew bundledJar --stacktrace
+
+      - name: Locate plugin JAR
         id: jar_file
         run: |
-          JAR_FILE=$(ls build/libs/Villages-*.jar | head -n 1)
-          echo "file=$JAR_FILE" >> $GITHUB_OUTPUT
-          echo "filename=$(basename $JAR_FILE)" >> $GITHUB_OUTPUT
-      
+          JAR_FILE="plugin/build/libs/BattleArena-${{ steps.tag_version.outputs.version }}.jar"
+          test -f "$JAR_FILE"
+          echo "file=$JAR_FILE" >> "$GITHUB_OUTPUT"
+          echo "filename=$(basename "$JAR_FILE")" >> "$GITHUB_OUTPUT"
+
+      - name: Upload plugin JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: BattleArena-${{ steps.tag_version.outputs.version }}
+          path: ${{ steps.jar_file.outputs.file }}
+          if-no-files-found: error
+          retention-days: 90
+
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag_version.outputs.tag }}
           name: Release ${{ steps.tag_version.outputs.tag }}
           body: |
             ## Release ${{ steps.tag_version.outputs.tag }}
-            
-            Automated release from tag ${{ steps.tag_version.outputs.tag }}
-            
-            ### Downloads
-            - [Villages-${{ steps.tag_version.outputs.version }}.jar](${{ steps.jar_file.outputs.filename }})
+
+            Plugin JAR built from tag ${{ steps.tag_version.outputs.tag }} with the Gradle `bundledJar` task.
           files: ${{ steps.jar_file.outputs.file }}
           draft: false
           prerelease: false
