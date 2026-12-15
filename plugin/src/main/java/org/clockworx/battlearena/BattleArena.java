@@ -262,8 +262,10 @@ public class BattleArena extends JavaPlugin implements LoggerHolder, BattleArena
         this.arenaLoaders.clear();
 
         // Shutdown storage system. Joined on the main thread, same as enable.
-        // SQL shutdown runs on the provider's own executor and then stops that
-        // executor, so disable does not wait on the Bukkit scheduler either.
+        // SQL shutdown drains its own workers from a separate thread, then
+        // closes Hibernate. Disable waits for that future, so it does not
+        // return while a save is still using the database, and it does not
+        // wait on the Bukkit scheduler.
         if (this.storageManager != null) {
             try {
                 this.storageManager.shutdown().join();

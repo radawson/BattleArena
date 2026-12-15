@@ -10,8 +10,9 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import org.clockworx.battlearena.BattleArena;
@@ -36,12 +37,26 @@ import org.hibernate.query.Query;
  */
 public class HibernateStorageProvider implements StorageProvider {
 
+    /**
+     * How long disable waits for a save that is already running. After this,
+     * the pool is interrupted and the factory is closed anyway, so a stuck
+     * JDBC call cannot hang server shutdown the way the scheduler join hung
+     * startup. MySQL socket reads are also capped by the JDBC URL.
+     */
+    private static final long SHUTDOWN_DRAIN_SECONDS = 30L;
+
     private final BattleArena plugin;
     private final StorageManager.StorageType storageType;
     private final DatabaseSettings settings;
     private final HibernateSessionManager sessions;
     private final ExecutorService storageExecutor;
-    private final AtomicBoolean shutDown = new AtomicBoolean();
+    /**
+     * The single in-flight shutdown. Every caller receives this future, including
+     * a caller that arrives while the first close is still running. Completing
+     * a second call immediately would tell {@code onDisable} that storage is
+     * closed while the first caller is still waiting on the database.
+     */
+    private final AtomicReference<CompletableFuture<Void>> shutdownFuture = new AtomicReference<>();
 
     private volatile boolean available;
 
@@ -105,35 +120,89 @@ public class HibernateStorageProvider implements StorageProvider {
     }
 
     /**
-     * Closes the session factory and then stops {@link #storageExecutor}.
+     * Stops new SQL work, waits for work already running, then closes Hibernate.
      * <p>
-     * {@code onDisable} joins this future on the main thread. The close runs
-     * on the storage pool, which is already alive, so disable does not wait
-     * on a Bukkit scheduler task either. A second call returns immediately;
-     * {@link HibernateSessionManager#shutdown()} is itself idempotent, and
-     * the pool is stopped only once.
+     * {@code onDisable} joins this future on the main thread. The wait must
+     * not run on {@link #storageExecutor}. {@link ExecutorService#shutdown()}
+     * does not wait for termination, and waiting from one of the pool's own
+     * workers deadlocks: that worker cannot finish until the wait returns.
+     * A separate daemon thread rejects new tasks, drains the two workers, and
+     * only then calls {@link HibernateSessionManager#shutdown()}. The session
+     * manager closes the factory as soon as it is called and does not itself
+     * wait for an in-flight save, so the drain has to happen first.
+     * <p>
+     * Every caller gets the same future. A second call while the first close
+     * is still running waits for that close. It does not report success early.
      *
-     * @return a future that completes after the session factory is closed
+     * @return a future that completes after the workers have stopped and the
+     *         session factory has been closed
      */
     @Override
     public CompletableFuture<Void> shutdown() {
-        if (!shutDown.compareAndSet(false, true)) {
-            return CompletableFuture.completedFuture(null);
+        CompletableFuture<Void> created = new CompletableFuture<>();
+        CompletableFuture<Void> existing = shutdownFuture.compareAndExchange(null, created);
+        if (existing != null) {
+            return existing;
         }
 
-        return CompletableFuture.runAsync(() -> {
-            try {
-                sessions.shutdown();
-                available = false;
-                plugin.info("[BattleArena] " + storageType.name() + " storage shut down");
-            } finally {
-                // Stop accepting new SQL work once the factory is closed.
-                // shutdown() does not interrupt this worker, so the task can
-                // finish and the thread can exit. Do not awaitTermination
-                // here: this method is running on the pool it would wait for.
-                storageExecutor.shutdown();
+        // Not a storage worker, and not the Bukkit scheduler. onEnable is
+        // already over by the time disable runs, so this thread is allowed
+        // to block in awaitTermination without depending on a server tick.
+        Thread closer = new Thread(
+                () -> drainWorkersThenClose(created),
+                "BattleArena-" + storageType.name() + "-Storage-Shutdown");
+        closer.setDaemon(true);
+        closer.setContextClassLoader(plugin.getClass().getClassLoader());
+        closer.start();
+        return created;
+    }
+
+    /**
+     * Runs on the shutdown thread, never on a storage worker.
+     *
+     * @param done the future every {@link #shutdown()} caller is waiting on
+     */
+    private void drainWorkersThenClose(CompletableFuture<Void> done) {
+        // StorageAdapter checks this before queueing another save.
+        available = false;
+        // Reject further submissions. Tasks already queued or running continue
+        // and still see an open session factory.
+        storageExecutor.shutdown();
+        try {
+            if (!storageExecutor.awaitTermination(SHUTDOWN_DRAIN_SECONDS, TimeUnit.SECONDS)) {
+                plugin.warn("Timed out waiting for " + storageType.name()
+                        + " storage tasks to finish. Interrupting them.");
+                storageExecutor.shutdownNow();
+                if (!storageExecutor.awaitTermination(5L, TimeUnit.SECONDS)) {
+                    plugin.warn(storageType.name()
+                            + " storage tasks are still running after interrupt. Closing the session factory.");
+                }
             }
-        }, storageExecutor);
+            sessions.shutdown();
+            plugin.info("[BattleArena] " + storageType.name() + " storage shut down");
+            done.complete(null);
+        } catch (InterruptedException e) {
+            storageExecutor.shutdownNow();
+            Thread.currentThread().interrupt();
+            closeFactoryQuietly();
+            done.completeExceptionally(e);
+        } catch (Exception e) {
+            closeFactoryQuietly();
+            done.completeExceptionally(e);
+        }
+    }
+
+    /**
+     * Closes the session factory after a drain was interrupted or failed.
+     * A second close is safe: {@link HibernateSessionManager#shutdown()} ignores
+     * a factory that is already closed.
+     */
+    private void closeFactoryQuietly() {
+        try {
+            sessions.shutdown();
+        } catch (Exception closeError) {
+            plugin.error("Error closing " + storageType.name() + " storage after a failed shutdown", closeError);
+        }
     }
 
     @Override
