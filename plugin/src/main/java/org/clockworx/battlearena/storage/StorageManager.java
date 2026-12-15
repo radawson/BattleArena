@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 
 /**
  * Manages storage provider lifecycle and operations.
@@ -19,14 +20,18 @@ import java.util.concurrent.CompletableFuture;
  * Usage:
  * <pre>
  * StorageManager storage = new StorageManager(plugin);
- * storage.initialize().join(); // Wait for init
+ * storage.initialize().join(); // Wait for init during onEnable
  * 
  * // Save player data
- * storage.savePlayerData(uuid, playerSave);
+ * storage.savePlayerData(playerSave);
  * 
  * // Load player data
  * PlayerSave save = storage.loadPlayerData(uuid).join().orElse(null);
  * </pre>
+ * <p>
+ * {@link #initialize()} is joined on the main thread from {@code onEnable}.
+ * The active provider has to finish that future without the Bukkit scheduler.
+ * See {@link StorageProvider#initialize()}.
  */
 public class StorageManager {
     
@@ -232,6 +237,7 @@ public class StorageManager {
      * @param toType Target storage type
      * @return CompletableFuture with the count of migrated players
      */
+    @SuppressWarnings("unchecked")
     public CompletableFuture<Integer> migrateData(StorageType fromType, StorageType toType) {
         if (fromType == toType) {
             return CompletableFuture.completedFuture(0);
@@ -247,29 +253,76 @@ public class StorageManager {
             .thenCompose(v -> source.loadAllPlayerData())
             .thenCompose(playerSaves -> {
                 plugin.info("Exporting " + playerSaves.size() + " player saves for migration");
-                CompletableFuture<Void>[] saves = new CompletableFuture[playerSaves.size()];
+                CompletableFuture<?>[] saves = new CompletableFuture[playerSaves.size()];
                 int i = 0;
                 for (org.clockworx.battlearena.storage.PlayerSave save : playerSaves) {
                     saves[i++] = target.savePlayerData(save);
                 }
-                return CompletableFuture.allOf(saves);
+                int count = playerSaves.size();
+                // The count is the list just loaded. Do not load again and join()
+                // that future from this callback: the callback runs on the storage
+                // pool, and joining another task on that same small pool deadlocks.
+                return CompletableFuture.allOf(saves).thenApply(ignored -> count);
             })
-            .thenCompose(v -> {
-                int countValue = 0;
-                try {
-                    List<org.clockworx.battlearena.storage.PlayerSave> saves = source.loadAllPlayerData().join();
-                    countValue = saves.size();
-                } catch (Exception e) {
-                    plugin.error("Error counting migrated players: " + e.getMessage(), e);
-                }
-                final int count = countValue;
-                return source.shutdown()
-                    .thenCompose(v2 -> target.shutdown())
-                    .thenApply(v2 -> count);
-            })
-            .exceptionally(ex -> {
-                plugin.error("Migration failed: " + ex.getMessage(), ex);
-                throw new StorageException("Migration failed", ex);
-            });
+            .thenCompose(count -> source.shutdown()
+                .thenCompose(v2 -> target.shutdown())
+                .thenApply(v2 -> count))
+            .handle((count, error) -> finishMigration(source, target, count, error))
+            .thenCompose(future -> future);
+    }
+
+    /**
+     * Returns the migrated player count, or closes both providers and then
+     * fails with the original migration error. Shutdown is part of the
+     * returned future, so a caller waiting on migration cannot retry while
+     * the failed attempt still holds the database.
+     *
+     * @param source the provider data was read from
+     * @param target the provider data was written to
+     * @param count  the number of players copied, when the copy succeeded
+     * @param error  the stage failure, or null when the copy and close succeeded
+     * @return the count, or a future that fails after both providers have closed
+     */
+    private CompletableFuture<Integer> finishMigration(StorageProvider source, StorageProvider target,
+                                                       Integer count, Throwable error) {
+        if (error == null) {
+            return CompletableFuture.completedFuture(count);
+        }
+        plugin.error("Migration failed: " + error.getMessage(), error);
+        Throwable migrationError = unwrapCompletion(error);
+        return shutdownProvider(source)
+                .thenCompose(ignored -> shutdownProvider(target))
+                .thenCompose(ignored -> CompletableFuture.failedFuture(
+                        new StorageException("Migration failed", migrationError)));
+    }
+
+    /**
+     * Shuts a migration provider down and keeps the migration future moving
+     * if that close fails. The provider's own future still completes only
+     * after its workers have drained.
+     *
+     * @param provider the source or target opened for this migration
+     * @return a future that completes when shutdown has finished or failed
+     */
+    private CompletableFuture<Void> shutdownProvider(StorageProvider provider) {
+        return provider.shutdown().exceptionally(error -> {
+            plugin.warn("Storage shutdown during migration reported: " + error.getMessage());
+            return null;
+        });
+    }
+
+    /**
+     * Drops {@link CompletionException} wrappers so the migration error stored
+     * as the cause is the failure from initialize, load, or save.
+     *
+     * @param error the throwable from a completed migration stage
+     * @return the innermost cause that is not a completion wrapper
+     */
+    private static Throwable unwrapCompletion(Throwable error) {
+        Throwable current = error;
+        while (current instanceof CompletionException && current.getCause() != null) {
+            current = current.getCause();
+        }
+        return current;
     }
 }

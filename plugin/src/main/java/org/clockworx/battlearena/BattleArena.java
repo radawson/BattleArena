@@ -156,10 +156,17 @@ public class BattleArena extends JavaPlugin implements LoggerHolder, BattleArena
             this.warn("Failed to initialize event diagnostics", e);
         }
 
-        // Initialize storage system
+        // Initialize storage system.
+        // Join is intentional: arenas and modules expect storage to be ready
+        // before enable returns, and a failed init is logged so the plugin can
+        // still come up without persistence. The future must not be a Bukkit
+        // scheduler task. Paper does not run those until the server ticks, and
+        // the server cannot tick while the main thread is blocked in onEnable.
+        // SQL providers complete this on their own executor; flat file uses the
+        // common pool. Both run during enable.
         this.storageManager = new StorageManager(this);
         try {
-            this.storageManager.initialize().join(); // Block until ready
+            this.storageManager.initialize().join();
             this.storageAdapter = new StorageAdapter(this, this.storageManager);
             this.info("Storage system initialized successfully");
         } catch (Exception e) {
@@ -254,7 +261,11 @@ public class BattleArena extends JavaPlugin implements LoggerHolder, BattleArena
         this.arenaMaps.clear();
         this.arenaLoaders.clear();
 
-        // Shutdown storage system
+        // Shutdown storage system. Joined on the main thread, same as enable.
+        // SQL shutdown drains its own workers from a separate thread, then
+        // closes Hibernate. Disable waits for that future, so it does not
+        // return while a save is still using the database, and it does not
+        // wait on the Bukkit scheduler.
         if (this.storageManager != null) {
             try {
                 this.storageManager.shutdown().join();
