@@ -15,9 +15,19 @@ import java.util.concurrent.CompletableFuture;
  * 
  * All operations that may be slow (I/O, network) return CompletableFuture
  * to allow async execution and prevent blocking the main server thread.
- * 
+ * <p>
+ * {@link #initialize()} and {@link #shutdown()} are waited on from the main
+ * thread inside {@code onEnable} and {@code onDisable}. Those two futures
+ * must complete without a Bukkit or Paper scheduler task. The async
+ * scheduler does not run until the server is ticking, and the server does
+ * not tick while enable is blocked, so joining a scheduler task there hangs
+ * startup. Use an executor this provider owns, or
+ * {@link java.util.concurrent.CompletableFuture#runAsync(Runnable)} with no
+ * executor. Later gameplay calls may still hop back to the main thread
+ * through the scheduler; they are not joined during enable.
+ * <p>
  * Implementations must be thread-safe as operations may be called from
- * multiple threads (main thread, async scheduler, etc.).
+ * multiple threads (main thread, storage workers, and so on).
  */
 public interface StorageProvider {
     
@@ -31,13 +41,19 @@ public interface StorageProvider {
     
     /**
      * Initializes the storage provider.
-     * This is called once when the plugin enables.
-     * 
+     * This is called once when the plugin enables, and the main thread waits
+     * for the returned future before enable continues.
+     * <p>
      * For database providers, this should:
-     * - Establish connection(s)
-     * - Create tables if they don't exist
-     * - Run any necessary migrations
-     * 
+     * <ul>
+     *   <li>Establish connection(s)</li>
+     *   <li>Create tables if they don't exist</li>
+     *   <li>Run any necessary migrations</li>
+     * </ul>
+     * The work must run on an executor that is already executing during
+     * {@code onEnable}. Do not submit it with
+     * {@code BukkitScheduler.runTaskAsynchronously} or Paper's async scheduler.
+     *
      * @return CompletableFuture that completes when initialization is done
      * @throws StorageException if initialization fails
      */
@@ -45,8 +61,10 @@ public interface StorageProvider {
     
     /**
      * Shuts down the storage provider.
-     * This is called when the plugin disables.
-     * 
+     * This is called when the plugin disables, and the main thread waits for
+     * the returned future. The same rule as {@link #initialize()} applies:
+     * do not complete this future via the Bukkit or Paper scheduler.
+     * <p>
      * For database providers, this should:
      * - Flush any pending writes
      * - Close connection pools

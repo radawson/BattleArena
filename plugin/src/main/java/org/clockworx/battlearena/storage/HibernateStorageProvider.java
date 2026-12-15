@@ -8,10 +8,12 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
-import org.bukkit.plugin.IllegalPluginAccessException;
 import org.clockworx.battlearena.BattleArena;
 import org.clockworx.battlearena.entity.PlayerDataEntity;
 import org.clockworx.data.DatabaseSettings;
@@ -24,6 +26,13 @@ import org.hibernate.query.Query;
  * <p>
  * Schema creation is owned by Flyway; persistence uses the shared
  * {@link HibernateSessionManager} from the clockworx-data library.
+ * <p>
+ * SQL work runs on {@link #storageExecutor}, a pool this provider owns.
+ * It must not run on the Bukkit or Paper async scheduler. {@code onEnable}
+ * waits for {@link #initialize()} on the main thread, and that scheduler
+ * does not execute tasks until the server has started ticking. Joining a
+ * scheduler task there blocks the main thread forever, so the server never
+ * reaches its first tick and the task never starts.
  */
 public class HibernateStorageProvider implements StorageProvider {
 
@@ -31,7 +40,8 @@ public class HibernateStorageProvider implements StorageProvider {
     private final StorageManager.StorageType storageType;
     private final DatabaseSettings settings;
     private final HibernateSessionManager sessions;
-    private final Executor asyncExecutor;
+    private final ExecutorService storageExecutor;
+    private final AtomicBoolean shutDown = new AtomicBoolean();
 
     private volatile boolean available;
 
@@ -45,11 +55,11 @@ public class HibernateStorageProvider implements StorageProvider {
         this.plugin = plugin;
         this.storageType = storageType;
         this.settings = DatabaseSettingsBuilder.fromConfig(plugin, storageType);
-        this.asyncExecutor = createAsyncExecutor(plugin);
+        this.storageExecutor = createStorageExecutor(plugin, storageType);
         this.sessions = new HibernateSessionManager(
                 settings,
                 List.of(PlayerDataEntity.class),
-                asyncExecutor,
+                storageExecutor,
                 plugin.getLogger());
     }
 
@@ -58,6 +68,20 @@ public class HibernateStorageProvider implements StorageProvider {
         return storageType.getId();
     }
 
+    /**
+     * Opens the database and runs Flyway migrations.
+     * <p>
+     * The returned future is completed by {@link #storageExecutor}. Callers
+     * on the server thread, including {@code BattleArena.onEnable}, may join
+     * it. That join is safe only because this pool runs during enable.
+     * Scheduling the same work with
+     * {@code BukkitScheduler.runTaskAsynchronously} is not: Paper queues
+     * those tasks until the first tick, which cannot happen while enable is
+     * still blocked on the join.
+     *
+     * @return a future that completes when the schema is ready, or completes
+     *         exceptionally when migration or session-factory startup fails
+     */
     @Override
     public CompletableFuture<Void> initialize() {
         return CompletableFuture.runAsync(() -> {
@@ -77,16 +101,39 @@ public class HibernateStorageProvider implements StorageProvider {
                 plugin.error("Failed to initialize " + storageType.name() + " storage: " + e.getMessage(), e);
                 throw new StorageException("Failed to initialize " + storageType.name() + " storage", e);
             }
-        }, asyncExecutor);
+        }, storageExecutor);
     }
 
+    /**
+     * Closes the session factory and then stops {@link #storageExecutor}.
+     * <p>
+     * {@code onDisable} joins this future on the main thread. The close runs
+     * on the storage pool, which is already alive, so disable does not wait
+     * on a Bukkit scheduler task either. A second call returns immediately;
+     * {@link HibernateSessionManager#shutdown()} is itself idempotent, and
+     * the pool is stopped only once.
+     *
+     * @return a future that completes after the session factory is closed
+     */
     @Override
     public CompletableFuture<Void> shutdown() {
+        if (!shutDown.compareAndSet(false, true)) {
+            return CompletableFuture.completedFuture(null);
+        }
+
         return CompletableFuture.runAsync(() -> {
-            sessions.shutdown();
-            available = false;
-            plugin.info("[BattleArena] " + storageType.name() + " storage shut down");
-        }, asyncExecutor);
+            try {
+                sessions.shutdown();
+                available = false;
+                plugin.info("[BattleArena] " + storageType.name() + " storage shut down");
+            } finally {
+                // Stop accepting new SQL work once the factory is closed.
+                // shutdown() does not interrupt this worker, so the task can
+                // finish and the thread can exit. Do not awaitTermination
+                // here: this method is running on the pool it would wait for.
+                storageExecutor.shutdown();
+            }
+        }, storageExecutor);
     }
 
     @Override
@@ -237,18 +284,44 @@ public class HibernateStorageProvider implements StorageProvider {
         return playerSave;
     }
 
-    private static Executor createAsyncExecutor(BattleArena plugin) {
-        return task -> {
-            if (plugin.isEnabled() && !plugin.getServer().isStopping()) {
-                try {
-                    plugin.getServer().getScheduler().runTaskAsynchronously(plugin, task);
-                } catch (IllegalPluginAccessException e) {
-                    task.run();
-                }
-            } else {
-                task.run();
-            }
-        };
+    /**
+     * Builds the pool that runs Flyway, Hibernate, and later player-data I/O.
+     * <p>
+     * clockworx-data asks the plugin for an {@link java.util.concurrent.Executor}
+     * and documents the usual choice as "the Paper async scheduler, guarded by
+     * {@code plugin.isEnabled()}". That guard is what tied SQL startup to the
+     * Bukkit scheduler. While the plugin is enabling, {@code isEnabled()} is
+     * already true and the server is not stopping, so the guard submitted
+     * {@link #initialize()} with {@code runTaskAsynchronously}. The main thread
+     * then joined that future. Paper does not drain the async scheduler until
+     * it is ticking, and it cannot tick until every plugin's {@code onEnable}
+     * returns. The join waited for a task that was waiting for the join.
+     * <p>
+     * This pool starts work as soon as it is submitted, including during
+     * enable, which is what {@code CompletableFuture.runAsync} did on the
+     * common pool before the Hibernate migration. It is not the common pool:
+     * those threads outlive a plugin reload and keep the plugin classloader
+     * reachable. The threads here are daemon threads named for this backend,
+     * their context classloader is the plugin classloader (JDBC and Flyway
+     * resolve drivers through it; the Bukkit async scheduler sets the same
+     * loader), and {@link #shutdown()} stops the pool when the provider closes.
+     *
+     * @param plugin      the plugin whose classloader the workers must use
+     * @param storageType sqlite or mysql; included in the thread name so a
+     *                    hang in a thread dump identifies the backend
+     * @return a two-thread pool that runs storage I/O for this provider
+     */
+    private static ExecutorService createStorageExecutor(BattleArena plugin, StorageManager.StorageType storageType) {
+        ClassLoader pluginClassLoader = plugin.getClass().getClassLoader();
+        AtomicInteger threadId = new AtomicInteger();
+        String threadPrefix = "BattleArena-" + storageType.name() + "-Storage-";
+
+        return Executors.newFixedThreadPool(2, task -> {
+            Thread thread = new Thread(task, threadPrefix + threadId.incrementAndGet());
+            thread.setDaemon(true);
+            thread.setContextClassLoader(pluginClassLoader);
+            return thread;
+        });
     }
 
     private static Integer asInteger(Object value) {

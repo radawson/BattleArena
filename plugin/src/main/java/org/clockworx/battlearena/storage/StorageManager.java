@@ -19,14 +19,18 @@ import java.util.concurrent.CompletableFuture;
  * Usage:
  * <pre>
  * StorageManager storage = new StorageManager(plugin);
- * storage.initialize().join(); // Wait for init
+ * storage.initialize().join(); // Wait for init during onEnable
  * 
  * // Save player data
- * storage.savePlayerData(uuid, playerSave);
+ * storage.savePlayerData(playerSave);
  * 
  * // Load player data
  * PlayerSave save = storage.loadPlayerData(uuid).join().orElse(null);
  * </pre>
+ * <p>
+ * {@link #initialize()} is joined on the main thread from {@code onEnable}.
+ * The active provider has to finish that future without the Bukkit scheduler.
+ * See {@link StorageProvider#initialize()}.
  */
 public class StorageManager {
     
@@ -232,6 +236,7 @@ public class StorageManager {
      * @param toType Target storage type
      * @return CompletableFuture with the count of migrated players
      */
+    @SuppressWarnings("unchecked")
     public CompletableFuture<Integer> migrateData(StorageType fromType, StorageType toType) {
         if (fromType == toType) {
             return CompletableFuture.completedFuture(0);
@@ -247,28 +252,26 @@ public class StorageManager {
             .thenCompose(v -> source.loadAllPlayerData())
             .thenCompose(playerSaves -> {
                 plugin.info("Exporting " + playerSaves.size() + " player saves for migration");
-                CompletableFuture<Void>[] saves = new CompletableFuture[playerSaves.size()];
+                CompletableFuture<?>[] saves = new CompletableFuture[playerSaves.size()];
                 int i = 0;
                 for (org.clockworx.battlearena.storage.PlayerSave save : playerSaves) {
                     saves[i++] = target.savePlayerData(save);
                 }
-                return CompletableFuture.allOf(saves);
+                int count = playerSaves.size();
+                // The count is the list just loaded. Do not load again and join()
+                // that future from this callback: the callback runs on the storage
+                // pool, and joining another task on that same small pool deadlocks.
+                return CompletableFuture.allOf(saves).thenApply(ignored -> count);
             })
-            .thenCompose(v -> {
-                int countValue = 0;
-                try {
-                    List<org.clockworx.battlearena.storage.PlayerSave> saves = source.loadAllPlayerData().join();
-                    countValue = saves.size();
-                } catch (Exception e) {
-                    plugin.error("Error counting migrated players: " + e.getMessage(), e);
-                }
-                final int count = countValue;
-                return source.shutdown()
-                    .thenCompose(v2 -> target.shutdown())
-                    .thenApply(v2 -> count);
-            })
+            .thenCompose(count -> source.shutdown()
+                .thenCompose(v2 -> target.shutdown())
+                .thenApply(v2 -> count))
             .exceptionally(ex -> {
                 plugin.error("Migration failed: " + ex.getMessage(), ex);
+                // Close both providers so a failed migration does not leave
+                // storage threads running. shutdown() is idempotent.
+                source.shutdown();
+                target.shutdown();
                 throw new StorageException("Migration failed", ex);
             });
     }

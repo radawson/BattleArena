@@ -36,6 +36,16 @@ public class FlatFileStorageProvider implements StorageProvider {
         return "flatfile";
     }
     
+    /**
+     * Creates the player-save directory.
+     * <p>
+     * Uses {@link CompletableFuture#runAsync(Runnable)} with no executor, so
+     * the work runs on the common pool. {@code onEnable} joins this future on
+     * the main thread. The common pool runs during enable. The Bukkit async
+     * scheduler does not, and joining a task scheduled there hangs startup.
+     *
+     * @return a future that completes when the save directory exists
+     */
     @Override
     public CompletableFuture<Void> initialize() {
         return CompletableFuture.runAsync(() -> {
