@@ -1,0 +1,42 @@
+# Shared Paper-plugin CI for BattleArena.
+#
+# This caller replaces the old standalone `.github/workflows/build.yml`.
+# The reusable workflow lives in radawson/.github and is pinned to `main`.
+# It builds and tests the plugin, checks the resolved Paper API version,
+# uploads jars, and runs report-only Checkstyle.
+#
+# `.github/workflows/release.yml` is unchanged. That workflow still cuts a
+# GitHub Release from a version tag and still clones clockworx-data itself.
+#
+# Why these inputs:
+#   java-version        Every Gradle project sets JavaLanguageVersion.of(25).
+#   paper-api-version   build.gradle.kts and gradle/libs.versions.toml pin
+#                       io.papermc.paper:paper-api:26.1.2.build.74-stable.
+#                       plugin.yml / paper-plugin.yml use Bukkit api-version
+#                       1.21, which is not the Paper Maven coordinate.
+#   build-tool          Gradle and a leftover Maven pom.xml both exist.
+#                       Gradle is the maintained build (wrapper + modules).
+#   extra-checkouts     settings.gradle.kts uses includeBuild("../clockworx-data").
+#                       The shared workflow clones that sibling; the old
+#                       CI-only git clone step is gone with build.yml.
+#
+# This repository's default branch is master, not main. CI therefore runs
+# on pushes and pull requests targeting dev or master.
+
+name: Minecraft plugin CI
+
+on:
+  push:
+    branches: [dev, master]
+  pull_request:
+    branches: [dev, master]
+
+jobs:
+  ci:
+    uses: radawson/.github/.github/workflows/minecraft-plugin-ci.yml@main
+    with:
+      java-version: "25"
+      paper-api-version: "26.1.2"
+      build-tool: gradle
+      extra-checkouts: radawson/clockworx-data
+      lint: true
