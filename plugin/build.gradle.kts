@@ -100,6 +100,14 @@ tasks {
         archiveClassifier.set("")
     }
 
+    // `build` / `assemble` otherwise stop at the unshaded jar and the
+    // shadow intermediate. A Paper server loads the bundled JAR, which
+    // nests each module under modules/. Wire that task into assemble so
+    // the shared CI `./gradlew build` produces the deployable artifact.
+    assemble {
+        dependsOn("bundledJar")
+    }
+
     javadoc {
         (options as CoreJavadocOptions).addBooleanOption("Xdoclint:none", true)
     }
